@@ -1,0 +1,25 @@
+{
+	# We provide our own certs — disable ACME and HTTP→HTTPS auto-redirects
+	auto_https off
+}
+
+# ── n8n ──────────────────────────────────────────────────────────────────────
+https://:5678 {
+	tls /etc/caddy/certs/cert.pem /etc/caddy/certs/key.pem
+
+	reverse_proxy n8n:5678 {
+		header_up X-Forwarded-Proto https
+
+		# Flush immediately so SSE / push events aren't buffered
+		flush_interval -1
+	}
+}
+
+# ── NestJS API ────────────────────────────────────────────────────────────────
+https://:8000 {
+	tls /etc/caddy/certs/cert.pem /etc/caddy/certs/key.pem
+
+	reverse_proxy api:8000 {
+		header_up X-Forwarded-Proto https
+	}
+}
