@@ -87,7 +87,7 @@ The AI Agent has three Code Tool nodes attached to its Tools connector. All path
 | `read_file` | `{"filePath":"/workspace/<path>"}` or bare path string | File contents as UTF-8 string |
 | `write_file` | `{"filePath":"/workspace/<path>","content":"..."}` | `"Written: <path>"` |
 
-Full tool source is documented in `n8n/docs/agent-system-prompt.md`.
+Full tool source is documented in `n8n/docs/node-configs.md`.
 
 ---
 

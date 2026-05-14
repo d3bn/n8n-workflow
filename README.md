@@ -1,32 +1,72 @@
 # Explore — Agentic Software Creation Platform
 
-A fully Dockerized platform for running **agentic AI workflows** that scaffold and deliver software on demand. n8n orchestrates AI agents that receive a software requirement, generate code and configuration artifacts, and persist every result to PostgreSQL through a NestJS REST API. All traffic is served over HTTPS via Caddy.
+A Dockerized platform that turns Jira tickets into code. When a ticket moves to **In Progress**, an n8n workflow dispatches an AI agent (Claude Sonnet 4.6) that reads and writes files directly in a shared `/workspace` directory, then posts its summary back to the Jira ticket as a comment.
 
 ---
 
 ## What this project does
 
-1. A user (or another system) submits a software requirement to the platform.
-2. An n8n workflow picks it up, routes it through one or more AI agent nodes (e.g. OpenAI, Claude), and iteratively produces the requested software artifacts (source code, Dockerfiles, configs, etc.).
-3. The workflow calls the NestJS API to create a `Project` record and update it as work progresses, storing generated artifacts in PostgreSQL.
-4. Everything runs locally over HTTPS — no external services required beyond the AI provider of your choice.
+1. A Jira ticket moves to **In Progress**.
+2. An n8n workflow picks it up and builds a prompt from the ticket summary and description.
+3. The AI Agent (Claude Sonnet 4.6) uses three file-system tools (`list_directory`, `read_file`, `write_file`) to explore the project folder in `/workspace` and implement the requested changes.
+4. The agent posts its summary back to the Jira ticket as a comment with a link to resume the session.
 
 ---
 
 ## Architecture
 
 ```
-Browser / Client
-      │
-      ├── https://localhost:5678  ─► Caddy ─► n8n:5678   (workflow editor)
-      └── https://localhost:8000  ─► Caddy ─► api:8000   (NestJS REST API)
-                                        │
-                                   postgres:5432
-                                  ┌─────┴─────┐
-                               DB: n8n      DB: api
+┌─────────────────────────────────────────────────┐
+│                   Host Machine                  │
+│                                                 │
+│   ./workspace  ←──────────────────────────┐    │
+│   (bind mount)                            │    │
+└───────────────────────────────────────────┼────┘
+                                            │
+┌───────────────────────────────────────────┼────┐
+│            Docker Network — explore_net   │    │
+│                                           │    │
+│  ┌─────────┐    ┌──────────────────────┐  │    │
+│  │  Caddy  │───▶│        n8n           │──┘    │
+│  │  :5678  │    │  Workflow Editor     │       │
+│  └─────────┘    │  AI Agent            │       │
+│                 │  https://localhost:5678│      │
+│                 └──────────────────────┘       │
+│                          │                     │
+│                 ┌─────────────────┐            │
+│                 │  PostgreSQL 16  │            │
+│                 │  (n8n storage)  │            │
+│                 └─────────────────┘            │
+└────────────────────────────────────────────────┘
 ```
 
-Caddy is the sole TLS termination point. n8n and the API communicate with each other and with PostgreSQL over plain HTTP on an isolated Docker bridge network (`explore_net`). No service exposes a plain-HTTP port to the host.
+Caddy is the sole TLS termination point. n8n communicates with PostgreSQL over plain HTTP on the isolated `explore_net` bridge network.
+
+---
+
+## Workflow
+
+```
+[Jira Trigger — issue_updated]
+          ↓
+[If — statusCategory = "In Progress"]
+          ↓ (true)
+[Extract Ticket Details]
+          ↓
+[Compose Agent Prompt]
+          ↓
+[AI Agent (Claude Sonnet 4.6)] ←── [list_directory] Code Tool
+    ↑                          ←── [read_file     ] Code Tool
+    └── Simple Memory          ←── [write_file    ] Code Tool
+          ↓
+[Code — meta extractor]
+          ↓
+[Extract Result]
+          ↓
+[Post to Jira — issue comment]
+```
+
+See `n8n/README.md` for the full node-by-node reference.
 
 ---
 
@@ -34,8 +74,8 @@ Caddy is the sole TLS termination point. n8n and the API communicate with each o
 
 ```
 explore/
-├── Caddyfile                       # Caddy reverse-proxy + TLS config
-├── docker-compose.yml              # Orchestrates all four services
+├── Caddyfile                       # Caddy reverse-proxy + TLS config (n8n only)
+├── docker-compose.yml              # Orchestrates postgres, n8n, caddy, workspace-init
 ├── .env                            # Local secrets (not committed)
 │
 ├── certs/
@@ -43,192 +83,151 @@ explore/
 │   ├── key.pem                     # Private key
 │   └── openssl.cnf                 # Config used to generate / renew certs
 │
-├── postgres/
-│   └── init/
-│       └── 01-init.sql             # Creates the `api` database on first boot
+├── workspace/                      # Shared project files (bind-mounted into n8n)
 │
-└── api/                            # NestJS application
-    ├── Dockerfile                  # Multi-stage: development / builder / production
-    └── src/
-        ├── main.ts                 # Bootstrap — CORS, ValidationPipe, /api prefix
-        ├── app.module.ts           # Root module — ConfigModule + TypeORM wiring
-        ├── app.controller.ts       # GET /api/health
-        └── projects/
-            ├── projects.module.ts
-            ├── projects.controller.ts  # CRUD — /api/projects
-            ├── projects.service.ts
-            ├── entities/
-            │   └── project.entity.ts   # Project table with JSONB artifact storage
-            └── dto/
-                ├── create-project.dto.ts
-                └── update-project.dto.ts
+├── n8n/
+│   ├── Dockerfile                  # Extends n8nio/n8n:latest with Docker CLI
+│   ├── README.md                   # Workflow node-by-node reference
+│   └── docs/
+│       ├── node-configs.md         # System prompt + Code Tool source to paste into n8n
+│       ├── setup.md                # Step-by-step n8n UI setup guide
+│       └── meta-extractor.js       # Source for the meta extractor Code node
+│
+└── api/                            # NestJS API (disabled — not running)
 ```
 
 ---
 
 ## Services
 
-| Service | Image | Internal port | Host (HTTPS) | Purpose |
-|---|---|---|---|---|
-| `postgres` | `postgres:16-alpine` | 5432 | — | Persistent storage for n8n and the API |
-| `n8n` | `n8nio/n8n:latest` | 5678 | `https://localhost:5678` | Workflow editor and AI agent orchestrator |
-| `api` | Custom (NestJS) | 8000 | `https://localhost:8000` | REST API — tracks projects and artifacts |
-| `caddy` | `caddy:alpine` | — | 5678 / 8000 | TLS termination + reverse proxy |
+| Service | Image | Host port | Purpose |
+|---|---|---|---|
+| `postgres` | `postgres:16-alpine` | `5433` | Persistent storage for n8n workflows and credentials |
+| `n8n` | Custom (`n8n/Dockerfile`) | — | Workflow editor and AI agent orchestrator |
+| `caddy` | `caddy:alpine` | `5678` | TLS termination + reverse proxy for n8n |
+| `workspace-init` | `alpine` | — | One-shot: sets `/workspace` permissions to UID 1000 on startup |
 
 ---
 
-## API endpoints
-
-Base URL: `https://localhost:8000/api`
-
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/health` | Health check |
-| `POST` | `/projects` | Create a new project |
-| `GET` | `/projects` | List all projects |
-| `GET` | `/projects/:id` | Get a single project |
-| `PATCH` | `/projects/:id` | Update status, artifacts, or metadata |
-| `DELETE` | `/projects/:id` | Delete a project |
-
-### Project status lifecycle
-
-`pending` → `in_progress` → `completed` / `failed`
-
-n8n workflows update the project status via `PATCH /api/projects/:id` as agents work through a requirement.
-
----
-
-## Getting started
+## Running locally
 
 ### Prerequisites
 
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (includes Docker Compose)
-- OpenSSL (pre-installed on macOS and most Linux distros)
+- [ngrok](https://ngrok.com/download) — required to receive Jira webhooks
+- OpenSSL — pre-installed on macOS and most Linux distros
 
-### 1. Generate an encryption key for n8n
+---
+
+### 1. Generate the TLS certificate
+
+```bash
+cd certs && openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout key.pem -out cert.pem \
+  -days 825 -config openssl.cnf
+cd ..
+```
+
+Trust it on macOS so the browser stops warning you:
+
+```bash
+sudo security add-trusted-cert -d -r trustRoot \
+  -k /Library/Keychains/System.keychain \
+  certs/cert.pem
+```
+
+---
+
+### 2. Configure environment variables
+
+```bash
+cp .env.example .env
+```
+
+Generate an encryption key for n8n:
 
 ```bash
 openssl rand -hex 16
 ```
 
-Open `.env` and replace the placeholder:
+Open `.env` and set:
 
 ```env
 N8N_ENCRYPTION_KEY=<paste output here>
 ```
 
-### 2. Start the stack
+---
+
+### 3. Start the stack
 
 ```bash
 docker compose up --build
 ```
 
-On first run Docker will:
-- Pull `postgres:16-alpine`, `n8nio/n8n:latest`, and `caddy:alpine`
-- Build the NestJS API image
-- Create both databases (`n8n` and `api`)
-- Apply the TypeORM schema to the `api` database automatically
+On first run Docker will build the custom n8n image, pull `postgres:16-alpine` and `caddy:alpine`, and initialize the n8n database.
 
-### 3. Open the services
+Once running:
 
 | Service | URL |
 |---|---|
 | n8n workflow editor | https://localhost:5678 |
-| NestJS API | https://localhost:8000/api/health |
 
-> **Browser certificate warning** — the cert is self-signed. To silence it permanently on macOS, run:
-> ```bash
-> sudo security add-trusted-cert -d -r trustRoot \
->   -k /Library/Keychains/System.keychain \
->   certs/cert.pem
-> ```
+---
+
+### 4. Expose n8n via ngrok (required for Jira webhooks)
+
+Jira Cloud cannot reach `localhost` directly. Point ngrok at the HTTPS endpoint:
+
+```bash
+ngrok http https://localhost:5678 --host-header=localhost
+```
+
+Copy the forwarding URL and set it in `.env`:
+
+```env
+N8N_WEBHOOK_URL=https://abc123.ngrok-free.app/
+```
+
+Restart n8n to pick up the new URL:
+
+```bash
+docker compose restart n8n
+```
+
+> **Note:** The ngrok URL changes every time you restart ngrok (free plan). Each time it changes, update `N8N_WEBHOOK_URL` in `.env`, restart n8n, and reactivate any trigger nodes in the workflow to re-register with Jira.
+
+---
+
+### 5. Verify everything is running
+
+```bash
+# All containers should show as running
+docker compose ps
+
+# n8n startup logs
+docker logs explore_n8n --tail 30
+```
 
 ---
 
 ## Environment variables
 
-All variables live in `.env` at the project root.
-
 | Variable | Default | Description |
 |---|---|---|
 | `POSTGRES_USER` | `postgres` | PostgreSQL superuser name |
 | `POSTGRES_PASSWORD` | `postgres` | PostgreSQL superuser password |
-| `N8N_ENCRYPTION_KEY` | *(required)* | 32-char random key used to encrypt n8n credentials |
+| `N8N_ENCRYPTION_KEY` | *(required)* | Random key used to encrypt n8n credentials |
+| `N8N_WEBHOOK_URL` | `https://localhost:5678/` | Public base URL for webhook registration — set to ngrok URL for Jira integration |
 | `GENERIC_TIMEZONE` | `UTC` | Timezone for n8n workflow scheduling |
-| `N8N_HOST` | `localhost` | Hostname n8n uses when generating webhook URLs |
-
----
-
-## Connecting n8n to the API
-
-Inside the Docker network the API is reachable at `http://api:8000/api`. Use an **HTTP Request** node in any n8n workflow to call the API — for example, to record a new project:
-
-```
-POST http://api:8000/api/projects
-Content-Type: application/json
-
-{
-  "name": "my-service",
-  "description": "A NestJS microservice with Docker",
-  "requirements": { "language": "typescript", "framework": "nestjs" }
-}
-```
-
-The response includes the project `id`, which subsequent nodes use to `PATCH` status and artifacts as the agents complete their work.
 
 ---
 
 ## Renewing the TLS certificate
 
-The self-signed certificate expires after 365 days. To renew:
-
 ```bash
-openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
   -keyout certs/key.pem -out certs/cert.pem \
   -config certs/openssl.cnf
 
 docker compose restart caddy
 ```
-
----
-
-## Software & packages
-
-### Infrastructure
-
-| Software | Version | Role |
-|---|---|---|
-| Docker Compose | 3.8 | Service orchestration |
-| PostgreSQL | 16 (Alpine) | Primary database |
-| n8n | latest | Workflow automation and AI agent orchestration |
-| Caddy | Alpine | Reverse proxy and TLS termination |
-| Node.js | 22 (Alpine) | API runtime |
-
-### NestJS API — production dependencies
-
-| Package | Version | Role |
-|---|---|---|
-| `@nestjs/common` | ^11.0.1 | Core decorators and utilities |
-| `@nestjs/core` | ^11.0.1 | NestJS application kernel |
-| `@nestjs/platform-express` | ^11.0.1 | Express HTTP adapter |
-| `@nestjs/config` | ^4.0.4 | Environment variable management |
-| `@nestjs/typeorm` | ^11.0.1 | TypeORM integration module |
-| `typeorm` | ^0.3.28 | ORM for PostgreSQL |
-| `pg` | ^8.20.0 | PostgreSQL client driver |
-| `class-validator` | ^0.15.1 | DTO validation decorators |
-| `class-transformer` | ^0.5.1 | Object serialization / transformation |
-| `reflect-metadata` | ^0.2.2 | Decorator metadata (required by TypeORM) |
-| `rxjs` | ^7.8.1 | Reactive extensions (NestJS internals) |
-
-### NestJS API — development dependencies
-
-| Package | Version | Role |
-|---|---|---|
-| `@nestjs/cli` | ^11.0.0 | Build toolchain and code generation |
-| `@nestjs/testing` | ^11.0.1 | Unit and integration test utilities |
-| `typescript` | ^5.7.3 | TypeScript compiler |
-| `ts-node` | ^10.9.2 | TypeScript execution for development |
-| `ts-jest` | ^29.2.5 | Jest transformer for TypeScript |
-| `jest` | ^30.0.0 | Test runner |
-| `eslint` | ^9.18.0 | Linting |
-| `prettier` | ^3.4.2 | Code formatting |
