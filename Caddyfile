@@ -14,12 +14,3 @@ https://:5678 {
 		flush_interval -1
 	}
 }
-
-# ── NestJS API ────────────────────────────────────────────────────────────────
-https://:8000 {
-	tls /etc/caddy/certs/cert.pem /etc/caddy/certs/key.pem
-
-	reverse_proxy api:8000 {
-		header_up X-Forwarded-Proto https
-	}
-}
